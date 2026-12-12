@@ -39,6 +39,8 @@ async function collect(
   return chunks;
 }
 
+const chatBatch = { maxChunks: 10, maxBytes: 512_000, fillBlocks: true };
+
 describe("Streams capability", () => {
   it("appends durable chunks with a monotonic cursor and settles", async () => {
     const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
@@ -141,6 +143,182 @@ describe("Streams capability", () => {
 
       await reading;
       expect(batches).toEqual([[0], [1, 2, 3]]);
+    });
+  });
+
+  it("tails each chat flush without re-reading the growing block body", async () => {
+    const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
+    await runInDurableObject(
+      stub,
+      async ({ streams }: StreamHarnessObject, { storage }) => {
+        const writer = await streams.open("chat");
+        const sync = streams.__DO_NOT_USE_WILL_BREAK__sync();
+        // A reader waiting for a future seq re-parks before its peer wakes.
+        const future = upToDate();
+        const ahead = streams
+          .readBatches("chat", {
+            from: 1_000,
+            onUpToDate: future.onUpToDate
+          })
+          .next();
+        await future.reached;
+        const tail = upToDate();
+        const reader = streams.readBatches("chat", {
+          onUpToDate: tail.onUpToDate
+        });
+        let pending = reader.next();
+        await tail.reached;
+
+        const chunk = { type: "text-delta", id: "0", delta: "x".repeat(40) };
+        const json = JSON.stringify(chunk);
+        const sql = storage.sql;
+        const exec = sql.exec.bind(sql);
+        // Count queries projecting the body, excluding cursor/length reads.
+        let bodyReads = 0;
+        sql.exec = ((query: string, ...params: SqlStorageValue[]) => {
+          const cursor = exec(query, ...params);
+          if (
+            query.includes("cf_agents_stream_blocks") &&
+            cursor.columnNames.includes("body")
+          ) {
+            bodyReads++;
+          }
+          return cursor;
+        }) as typeof sql.exec;
+        try {
+          for (let i = 0; i < 30; i++) {
+            for (let j = 0; j < chatBatch.maxChunks; j++) {
+              sync.appendJson("chat", json, json.length, chatBatch);
+            }
+            expect((await pending).value).toEqual(
+              Array.from({ length: chatBatch.maxChunks }, (_, j) => ({
+                seq: i * chatBatch.maxChunks + j,
+                chunk
+              }))
+            );
+            pending = reader.next();
+          }
+          writer.append("last");
+          expect((await pending).value).toEqual([{ seq: 300, chunk: "last" }]);
+          writer.close();
+          expect((await reader.next()).done).toBe(true);
+          expect((await ahead).done).toBe(true);
+        } finally {
+          sql.exec = exec;
+        }
+        expect(bodyReads).toBe(0);
+      }
+    );
+  });
+
+  it("isolates live chunks from the writer and other readers", async () => {
+    const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
+    await runInDurableObject(stub, async ({ streams }: StreamHarnessObject) => {
+      const writer = await streams.open("shared");
+      const a = upToDate();
+      const b = upToDate();
+      const first = streams.readBatches("shared", a);
+      const second = streams.readBatches("shared", b);
+      const left = first.next();
+      const right = second.next();
+      await Promise.all([a.reached, b.reached]);
+      const input = { nested: [1] };
+      writer.append(input);
+      input.nested[0] = 2;
+      const item = (await left).value?.[0].chunk;
+      expect(item).toEqual({ nested: [1] });
+      (item as typeof input).nested[0] = 3;
+      expect((await right).value).toEqual([{ seq: 0, chunk: { nested: [1] } }]);
+      writer.close();
+      expect((await first.next()).done).toBe(true);
+      expect((await second.next()).done).toBe(true);
+    });
+  });
+
+  it.each(["append", "flush"])(
+    "never delivers a rolled-back %s",
+    async (path) => {
+      const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
+      await runInDurableObject(
+        stub,
+        async ({ streams }: StreamHarnessObject, { storage }) => {
+          const writer = await streams.open("tx");
+          const tail = upToDate();
+          const reader = streams.readBatches("tx", tail);
+          const pending = reader.next();
+          await tail.reached;
+          expect(() =>
+            storage.transactionSync(() => {
+              if (path === "append") writer.append("old");
+              else {
+                const sync = streams.__DO_NOT_USE_WILL_BREAK__sync();
+                sync.appendJson("tx", '"old"', 5, chatBatch);
+                sync.flush("tx");
+              }
+              throw new Error("rollback");
+            })
+          ).toThrow("rollback");
+          // Let the waiter resume once, then reuse the rolled-back seq.
+          await Promise.resolve();
+          writer.append("new");
+          writer.close();
+          expect((await pending).value).toEqual([{ seq: 0, chunk: "new" }]);
+          expect((await reader.next()).done).toBe(true);
+        }
+      );
+    }
+  );
+
+  it("ignores a rolled-back replacement at the same cursor", async () => {
+    const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
+    await runInDurableObject(
+      stub,
+      async ({ streams }: StreamHarnessObject, { storage }) => {
+        const writer = await streams.open("original");
+        const sync = streams.__DO_NOT_USE_WILL_BREAK__sync();
+        const tail = upToDate();
+        const reader = streams.readBatches("original", tail);
+        const pending = reader.next();
+        await tail.reached;
+        writer.append("committed");
+        expect(() =>
+          storage.transactionSync(() => {
+            sync.deleteUnchecked("original");
+            sync.insertStream("original", null, undefined);
+            writer.append("rolled back");
+            throw new Error("rollback");
+          })
+        ).toThrow("rollback");
+        expect((await pending).value).toEqual([{ seq: 0, chunk: "committed" }]);
+        writer.close();
+        expect((await reader.next()).done).toBe(true);
+      }
+    );
+  });
+
+  it("rechecks the log between pages of a live flush when an id is reused", async () => {
+    const stub = env.StreamHarnessObject.getByName(crypto.randomUUID());
+    await runInDurableObject(stub, async ({ streams }: StreamHarnessObject) => {
+      await streams.open("reused");
+      const sync = streams.__DO_NOT_USE_WILL_BREAK__sync();
+      const tail = upToDate();
+      const reader = streams.readBatches("reused", {
+        from: 1,
+        batchSize: 1,
+        onUpToDate: tail.onUpToDate
+      });
+      const pending = reader.next();
+      await tail.reached;
+      for (let i = 0; i < 3; i++)
+        sync.appendJson("reused", String(i), 1, chatBatch);
+      sync.flush("reused");
+      expect((await pending).value).toEqual([{ seq: 1, chunk: 1 }]);
+      sync.deleteUnchecked("reused");
+      const replacement = await streams.open("reused");
+      for (let i = 0; i < 3; i++) replacement.append(i + 10);
+      replacement.close();
+      expect((await reader.next()).value).toEqual([{ seq: 2, chunk: 12 }]);
+      expect((await reader.next()).done).toBe(true);
     });
   });
 
