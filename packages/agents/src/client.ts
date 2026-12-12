@@ -553,14 +553,8 @@ export class AgentClient<
       resolve: (value: unknown) => void;
       reject: (error: Error) => void;
       stream?: StreamOptions;
-      /**
-       * Whether the request was actually transmitted to the server.
-       * Requests issued while disconnected sit in PartySocket's internal
-       * buffer (transmitted: false) and are flushed on the next open —
-       * they survive a transient close instead of being rejected, since
-       * the server never saw them and re-delivery can't double-execute.
-       */
-      transmitted: boolean;
+      /** The exact frame in PartySocket's buffer, cleared on transmission. */
+      queuedRequest: string | undefined;
     }
   >();
   private _readyPromise!: Promise<void>;
@@ -777,7 +771,7 @@ export class AgentClient<
     this.addEventListener("open", () => {
       this.connectionError = null;
       for (const pending of this._pendingCalls.values()) {
-        pending.transmitted = true;
+        pending.queuedRequest = undefined;
       }
       const native = this.#capnWeb.current;
       if (native) this.#nativeQueue.flush(native);
@@ -818,6 +812,17 @@ export class AgentClient<
   }
 
   /**
+   * PartySocket flushes before "open", so remove rejected requests now.
+   * Each serialized RPC includes its unique id. Keep every other frame
+   * (including state updates and raw sends) in its original order.
+   */
+  #discardQueuedRequests(requests: ReadonlySet<string>) {
+    for (const frame of this.drainQueuedMessages()) {
+      if (typeof frame !== "string" || !requests.has(frame)) super.send(frame);
+    }
+  }
+
+  /**
    * Reject pending RPC calls with the given reason.
    * With `onlyTransmitted`, calls still sitting in the send buffer are
    * kept pending (they'll be flushed on reconnect).
@@ -826,9 +831,17 @@ export class AgentClient<
     reason: string,
     { onlyTransmitted = false }: { onlyTransmitted?: boolean } = {}
   ) {
+    // Drain once for the whole batch, before invoking any user callbacks.
+    if (!onlyTransmitted) {
+      const discarded = new Set<string>();
+      for (const { queuedRequest } of this._pendingCalls.values()) {
+        if (queuedRequest !== undefined) discarded.add(queuedRequest);
+      }
+      if (discarded.size) this.#discardQueuedRequests(discarded);
+    }
     const error = new Error(reason);
     for (const [id, pending] of this._pendingCalls) {
-      if (onlyTransmitted && !pending.transmitted) continue;
+      if (onlyTransmitted && pending.queuedRequest !== undefined) continue;
       this._pendingCalls.delete(id);
       pending.reject(error);
       pending.stream?.onError?.(reason);
@@ -890,6 +903,8 @@ export class AgentClient<
 
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
+      const request: RPCRequest = { args, id, method, type: MessageType.RPC };
+      const frame = JSON.stringify(request);
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
       const { stream: streamOptions, timeout } = splitCallOptions(options);
@@ -908,6 +923,9 @@ export class AgentClient<
         timeoutId = setTimeout(() => {
           const pending = this._pendingCalls.get(id);
           this._pendingCalls.delete(id);
+          if (pending?.queuedRequest !== undefined) {
+            this.#discardQueuedRequests(new Set([pending.queuedRequest]));
+          }
           const errorMessage = `RPC call to ${method} timed out after ${effectiveTimeout}ms`;
           pending?.stream?.onError?.(errorMessage);
           reject(new Error(errorMessage));
@@ -924,20 +942,10 @@ export class AgentClient<
           resolve(value);
         },
         stream: streamOptions,
-        // If the socket is open, send() below transmits synchronously;
-        // otherwise the request is buffered until the next open event
-        // (the "open" listener then marks it transmitted).
-        transmitted: this.readyState === this.OPEN
+        queuedRequest: this.readyState === this.OPEN ? undefined : frame
       });
 
-      const request: RPCRequest = {
-        args,
-        id,
-        method,
-        type: MessageType.RPC
-      };
-
-      this.send(JSON.stringify(request));
+      this.send(frame);
     });
   }
 }

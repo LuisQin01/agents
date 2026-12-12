@@ -743,6 +743,64 @@ describe("AgentClient", () => {
       await expect(buffered).resolves.toBe(3);
     });
 
+    it("does not send a queued RPC that timed out before connecting", async () => {
+      client = new AgentClient({
+        ...getTestWorkerHost(),
+        agent: "TestCallableAgent",
+        name: `rpc-queued-timeout-${crypto.randomUUID()}`,
+        startClosed: true
+      });
+
+      await expect(client.call("bump", [], { timeout: 10 })).rejects.toThrow(
+        /timed out/
+      );
+
+      // Retry while still offline. The server counts executions of bump().
+      const retry = client.call("bump");
+      client.reconnect();
+      await expect(retry).resolves.toBe(1);
+    });
+
+    it("preserves other queued calls and state updates in order on timeout", async () => {
+      client = new AgentClient({
+        ...getTestWorkerHost(),
+        agent: "TestCallableAgent",
+        name: `rpc-queued-order-${crypto.randomUUID()}`,
+        startClosed: true
+      });
+
+      const first = client.call("bump");
+      const expired = client.call("bump", [], { timeout: 10 });
+      client.setState({ value: 10 });
+      const last = client.call("bump");
+      await expect(expired).rejects.toThrow(/timed out/);
+
+      client.reconnect();
+      await expect(first).resolves.toBe(1);
+      await expect(last).resolves.toBe(2);
+      // The state update must land between the two increments.
+      expect(client.state).toEqual({ value: 11 });
+    });
+
+    it("does not replay queued RPCs rejected by close() on a later reconnect", async () => {
+      client = new AgentClient({
+        ...getTestWorkerHost(),
+        agent: "TestCallableAgent",
+        name: `rpc-queued-close-${crypto.randomUUID()}`,
+        startClosed: true
+      });
+
+      const pending = [client.call("bump"), client.call("bump")];
+      client.close();
+      for (const call of pending) {
+        await expect(call).rejects.toThrow("Connection closed");
+      }
+
+      client.reconnect();
+      await client.ready;
+      await expect(client.call("bump")).resolves.toBe(1);
+    });
+
     it("applies a default timeout to non-streaming calls", async () => {
       const { host, protocol } = getTestWorkerHost();
 
